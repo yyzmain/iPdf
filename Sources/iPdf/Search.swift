@@ -60,7 +60,7 @@ final class Search: NSObject, NSSearchFieldDelegate {
         if !isOpen {
             isOpen = true
             reader?.updateChrome()
-            reader?.resize()
+            if reader?.toolbarHidden == true { reader?.resize() }
         }
         field.selectText(nil)
     }
@@ -71,7 +71,7 @@ final class Search: NSObject, NSSearchFieldDelegate {
         field.stringValue = ""
         changed()
         reader?.updateChrome()
-        reader?.resize()
+        if reader?.toolbarHidden == true { reader?.resize() }
     }
     func control(_ control:NSControl,textView:NSTextView,doCommandBy selector:Selector) -> Bool {
         if selector == #selector(NSResponder.cancelOperation(_:)) { close(); return true }

@@ -189,8 +189,9 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     lazy var pdf = Canvas()
     lazy var search = Search(reader:self)
     private let tabProgress = TabProgress()
-    private var controls = NSStackView()
-    private var navigation = NSStackView()
+    private let controls = NSView()
+    private lazy var toolbarHeight = controls.heightAnchor.constraint(equalToConstant:46)
+    private var toolbarGroups = [(view:NSView, center:NSLayoutConstraint)]()
     private(set) var toolbarHidden = prefs.bool(forKey:"toolbarHidden")
     private var sidebarRequested = false
     lazy var side = Sidebar()
@@ -203,7 +204,6 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     private var viewportPending = false
     private var continuousSize = NSSize.zero
     private var compactGroups = [NSView]()
-    private var groupWidths = [CGFloat]()
     private var findGroup = NSView()
     private var lastSaved: [String:Double]?
     private var resizePending = false
@@ -335,12 +335,16 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         let pages = group(button(.prevPage,"chevron.up"),page,total,button(.nextPage,"chevron.down"))
         let scaling = group(button(.smaller,"minus"),percent,button(.larger,"plus"))
         let fitting = group(button(.width,"arrow.left.and.right"),button(.fit,"arrow.up.left.and.arrow.down.right"))
-        navigation = row([sidebar,history,pages,scaling,fitting])
         compactGroups = [pages,sidebar,scaling,history,fitting]
-        groupWidths = compactGroups.map { $0.fittingSize.width }
         findGroup = group(button(.find,"magnifyingglass"))
-        controls = row([navigation,findGroup])
-        controls.edgeInsets = NSEdgeInsets(top:7,left:6,bottom:7,right:6)
+        toolbarHeight.isActive = true
+        for view in [sidebar,history,pages,scaling,fitting,findGroup,search.bar] as [NSView] {
+            controls.addSubview(view)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            let center = view.centerXAnchor.constraint(equalTo:controls.centerXAnchor)
+            NSLayoutConstraint.activate([center,view.centerYAnchor.constraint(equalTo:controls.centerYAnchor)])
+            toolbarGroups.append((view,center))
+        }
         switch state["side"] {
         case 0: sidebarRequested = false
         case 1: sidebarRequested = true
@@ -351,7 +355,7 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         body.spacing = 0
         let stack = row([controls,body],vertical:true)
         stack.spacing = 0
-        controls.centerXAnchor.constraint(equalTo:stack.centerXAnchor).isActive = true
+        controls.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true
         body.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true
         pdf.heightAnchor.constraint(equalTo:body.heightAnchor).isActive = true
         side.view.heightAnchor.constraint(equalTo:body.heightAnchor).isActive = true
@@ -466,46 +470,60 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         guard window?.representedURL != nil else { return }
         toolbarHidden.toggle()
         prefs.set(toolbarHidden, forKey:"toolbarHidden")
-        if toolbarHidden {
-            window?.makeFirstResponder(pdf)
-            if search.isOpen { search.close() }
+        if toolbarHidden && search.isOpen {
+            search.close()
+            return
         }
+        if toolbarHidden { window?.makeFirstResponder(pdf) }
         updateChrome()
         resize()
     }
 
     func updateChrome() {
         let searching = search.isOpen
-        let attached = controls.arrangedSubviews.contains(search.bar)
-        if searching && !attached { controls.addArrangedSubview(search.bar) }
-        if !searching && attached { controls.removeView(search.bar) }
-        let hideControls = toolbarHidden && !searching
         let hideSide = toolbarHidden || !sidebarRequested
         if !hideSide { side.attach(pdf) }
-        var remaining = (window?.contentView?.bounds.width ?? 0)
-            - controls.edgeInsets.left - controls.edgeInsets.right
-        if searching {
-            remaining -= search.bar.fittingSize.width + findGroup.fittingSize.width + controls.spacing * 2
+        var changed = side.view.isHidden != hideSide
+        if changed { side.view.isHidden = hideSide }
+
+        // Centre the visible groups themselves. The search bar never participates
+        // in the normal row's width, even while AppKit is ending text editing.
+        let gap: CGFloat = 8
+        var widths = [ObjectIdentifier: CGFloat]()
+        var width: CGFloat = 0
+        let available = (window?.contentView?.bounds.width ?? 0) - 12
+        func include(_ view: NSView, required: Bool) {
+            let measured = view.fittingSize.width
+            let next = width + (widths.isEmpty ? 0 : gap) + measured
+            guard required || next <= available else { return }
+            widths[ObjectIdentifier(view)] = measured
+            width = next
         }
-        var changed = searching != attached
-        func hide(_ view: NSView, _ hidden: Bool) {
-            guard view.isHidden != hidden else { return }
-            view.isHidden = hidden
+        if searching { include(search.bar,required:true) }
+        if searching || !toolbarHidden { include(findGroup,required:true) }
+        if !toolbarHidden {
+            for group in compactGroups { include(group,required:!searching) }
+        }
+        let height: CGFloat = widths.isEmpty ? 0 : 46
+        if toolbarHeight.constant != height {
+            toolbarHeight.constant = height
             changed = true
         }
-        var visible = 0
-        for (group, width) in zip(compactGroups,groupWidths) {
-            let required = width + (visible == 0 ? 0 : navigation.spacing)
-            let show = !searching || remaining >= required
-            hide(group,!show)
-            if show {
-                remaining -= required
-                visible += 1
+        var x = -width / 2
+        for (view,center) in toolbarGroups {
+            let measured = widths[ObjectIdentifier(view)]
+            let hidden = measured == nil
+            if view.isHidden != hidden {
+                view.isHidden = hidden
+                changed = true
             }
+            guard let w = measured else { continue }
+            if center.constant != x + w / 2 {
+                center.constant = x + w / 2
+                changed = true
+            }
+            x += w + gap
         }
-        hide(controls,hideControls)
-        hide(navigation,toolbarHidden || visible == 0)
-        hide(side.view,hideSide)
         if changed { window?.contentView?.layoutSubtreeIfNeeded() }
     }
 
@@ -692,7 +710,12 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
             return
         case .sidebar:
             sidebarRequested = toolbarHidden || !sidebarRequested
-            if toolbarHidden { toggleReaderToolbar() } else { updateChrome() }
+            if toolbarHidden {
+                toggleReaderToolbar()
+                schedule()
+                return
+            }
+            updateChrome()
         case .larger:
             pdf.zoomIn(nil)
             return
