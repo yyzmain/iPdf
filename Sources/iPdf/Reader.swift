@@ -17,14 +17,24 @@ final class ReaderWindow: NSWindow {
     private var dragStart: (point: NSPoint, origin: NSPoint)?
 
     override func sendEvent(_ event: NSEvent) {
-        guard [.scrollWheel, .rightMouseDown, .leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type),
-              representedURL != nil, let pdf = (windowController as? Reader)?.pdf,
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown:
+            dragStart = nil
+            // Let AppKit finish activating the window before handling PDF gestures.
+            guard NSApp.isActive, isKeyWindow else { return super.sendEvent(event) }
+        case .leftMouseDragged, .leftMouseUp:
+            guard dragStart != nil else { return super.sendEvent(event) }
+        case .scrollWheel:
+            break
+        default:
+            return super.sendEvent(event)
+        }
+        guard representedURL != nil, let pdf = (windowController as? Reader)?.pdf,
               let scroll = pdf.documentView?.enclosingScrollView else {
             return super.sendEvent(event)
         }
         let clip = scroll.contentView
         let point = event.locationInWindow
-        if event.type == .leftMouseDown { dragStart = nil }
         if let start = dragStart, event.type == .leftMouseDragged || event.type == .leftMouseUp {
             if event.type == .leftMouseUp {
                 dragStart = nil
