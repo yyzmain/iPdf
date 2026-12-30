@@ -17,7 +17,7 @@ final class ReaderWindow: NSWindow {
     private var dragStart: (point: NSPoint, origin: NSPoint)?
 
     override func sendEvent(_ event: NSEvent) {
-        guard [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type),
+        guard [.scrollWheel, .rightMouseDown, .leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type),
               representedURL != nil, let pdf = (windowController as? Reader)?.pdf,
               let scroll = pdf.documentView?.enclosingScrollView else {
             return super.sendEvent(event)
@@ -46,6 +46,11 @@ final class ReaderWindow: NSWindow {
             return super.sendEvent(event)
         }
         let flags = event.modifierFlags
+        if event.type == .rightMouseDown || (event.type == .leftMouseDown && flags.contains(.control)),
+           let reader = windowController as? Reader {
+            reader.showPageMenu(event, hit: hit)
+            return
+        }
         if event.type == .scrollWheel && !flags.intersection([.control, .command]).isEmpty {
             let delta = event.scrollingDeltaY
             guard delta != 0 else { return }
@@ -71,7 +76,9 @@ final class ReaderWindow: NSWindow {
 
 final class Canvas: PDFView {
     override func copy(_ sender: Any?) {
-        if document?.allowsCopying == true { super.copy(sender) }
+        guard document?.allowsCopying == true, let text = currentSelection?.string, !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
     override func keyDown(with event: NSEvent) {
         guard event.modifierFlags.intersection([.command,.control,.option]).isEmpty else {
