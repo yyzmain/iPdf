@@ -138,8 +138,14 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let nav = menu("导航")
         for cmd in Command.allCases {
             let (name,key) = cmd.label
-            let m = cmd == .printDoc ? file : cmd.rawValue < Command.sidebar.rawValue ? edit :
-                cmd.rawValue < Command.jump.rawValue ? view : nav
+            let m: NSMenu
+            switch cmd {
+            case .printDoc: m = file
+            case .find, .next, .previous: m = edit
+            case .jump, .back, .forward, .prevPage, .nextPage: m = nav
+            case .sidebar, .larger, .smaller, .actual, .width, .fit,
+                 .continuous, .single, .double, .spread: m = view
+            }
             let item = m.addItem(withTitle: name, action: #selector(Reader.run(_:)), keyEquivalent: key)
             item.tag = cmd.rawValue
             if cmd == .previous { item.keyEquivalentModifierMask = [.command,.shift] }
@@ -185,28 +191,51 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         (window.tabGroup?.selectedWindow ?? window).close()
     }
 
-    private var closedPaths = prefs.stringArray(forKey:"closedTabs") ?? [] {
-        didSet {
-            if prefs.bool(forKey:"history") {
-                prefs.set(closedPaths, forKey:"closedTabs")
-            } else {
-                prefs.removeObject(forKey:"closedTabs")
-            }
+    private struct ClosedTab {
+        let path: String
+        var persist: Bool
+    }
+    private var closedTabs: [ClosedTab] = {
+        guard (prefs.object(forKey:"history") as? Bool) ?? true else { return [] }
+        return (prefs.stringArray(forKey:"closedTabs") ?? []).prefix(10).map {
+            ClosedTab(path:$0, persist:true)
         }
+    }()
+
+    private func syncClosedTabs() {
+        let paths = closedTabs.compactMap { $0.persist ? $0.path : nil }
+        if paths.isEmpty { prefs.removeObject(forKey:"closedTabs") }
+        else { prefs.set(paths,forKey:"closedTabs") }
     }
 
     func recordClosedTab(_ url: URL) {
-        closedPaths = Array(([url.path] + closedPaths.filter { $0 != url.path }).prefix(10))
+        closedTabs.removeAll { $0.path == url.path }
+        closedTabs.insert(ClosedTab(path:url.path,persist:prefs.bool(forKey:"history")),at:0)
+        if closedTabs.count > 10 { closedTabs.removeLast() }
+        syncClosedTabs()
+    }
+
+    private func removeClosedTab(_ path: String) {
+        guard let i = closedTabs.firstIndex(where:{ $0.path == path }) else { return }
+        closedTabs.remove(at:i)
+        syncClosedTabs()
     }
 
     func clearClosedTabs() {
-        closedPaths = []
+        closedTabs = []
+        syncClosedTabs()
     }
 
     @objc private func restoreTab() {
-        guard let path = closedPaths.first else { return }
-        closedPaths.removeFirst()
-        open(URL(fileURLWithPath:path))
+        guard let path = closedTabs.first?.path else { return }
+        let url = URL(fileURLWithPath:path)
+        open(url)
+        // Keep failed entries available, but let the next shortcut reach older tabs.
+        if closedTabs.first?.path == path, closedTabs.count > 1 {
+            let failed = closedTabs.removeFirst()
+            closedTabs.append(failed)
+            syncClosedTabs()
+        }
     }
 
     @objc func choose() {
@@ -219,6 +248,7 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard input.isFileURL else { return }
         let url = input.standardizedFileURL.resolvingSymlinksInPath()
         if let existing = readers.first(where: { $0.window?.representedURL == url }) {
+            removeClosedTab(url.path)
             existing.showWindow(nil)
             return
         }
@@ -229,12 +259,12 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         r.window?.tabbingMode = prefs.bool(forKey:"tabs") ? .automatic : .disallowed
         if empty == nil {
             readers.append(r)
-            if prefs.bool(forKey:"tabs"), let parent = current?.window {
+            if prefs.bool(forKey:"tabs"), let parent = current?.window, let child = r.window {
                 parent.tabbingMode = .automatic
-                parent.addTabbedWindow(r.window!, ordered:.above)
+                parent.addTabbedWindow(child, ordered:.above)
             }
         }
-        closedPaths.removeAll { $0 == url.path }
+        removeClosedTab(url.path)
         r.showWindow(nil)
         if prefs.bool(forKey:"history") {
             prefs.set(Array(([url.path] + recent.filter { $0 != url.path }).prefix(10)), forKey:"recent")
@@ -245,12 +275,18 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         SettingsPanel().present()
     }
 
+    func clearReadingStates(forgetOpen: Bool = false) {
+        readers.forEach { $0.resetSavedState(forgetOpen:forgetOpen) }
+        prefs.removeObject(forKey:"states")
+    }
+
     func refreshHistory() {
         if !prefs.bool(forKey:"history") {
             prefs.removeObject(forKey:"recent")
-            clearClosedTabs()
+            for i in closedTabs.indices { closedTabs[i].persist = false }
+            syncClosedTabs()
         }
-        if !prefs.bool(forKey:"remember") { prefs.removeObject(forKey:"states") }
+        if !prefs.bool(forKey:"remember") { clearReadingStates() }
         readers.filter { $0.window?.representedURL == nil }.forEach { $0.home() }
     }
 }

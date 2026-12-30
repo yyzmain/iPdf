@@ -6,16 +6,19 @@ extension Reader {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.allowsContextMenuPlugIns = false
-        if let text = pdf.currentSelection?.string, !text.isEmpty {
+        if let selection = pdf.currentSelection, !selection.pages.isEmpty {
             let allowed = pdf.document?.allowsCopying == true
             menu.command("复制", #selector(copyText), self, "c").isEnabled = allowed
             menu.command("全选", #selector(PDFView.selectAll(_:)), pdf, "a")
-            menu.addItem(.separator())
-            let preview = String(text.prefix(16)).replacingOccurrences(of: "\n", with: " ")
-            let suffix = text.count > 16 ? "…" : ""
-            let find = menu.command("在文档中查找“\(preview)\(suffix)”", #selector(findSelection(_:)), self)
-            find.representedObject = text
             if allowed {
+                menu.addItem(.separator())
+                var title = "在文档中查找选中文字"
+                if selection.pages.count == 1, let text = selection.string, !text.isEmpty {
+                    let preview = String(text.prefix(16)).replacingOccurrences(of: "\n", with: " ")
+                    let suffix = text.prefix(17).count > 16 ? "…" : ""
+                    title = "在文档中查找“\(preview)\(suffix)”"
+                }
+                menu.command(title, #selector(findSelection(_:)), self).representedObject = selection
                 // Keep the system's provider, target and selection context.
                 let native = hit.menu(for: event) ?? pdf.menu(for: event)
                 let items = native?.items ?? []
@@ -40,7 +43,8 @@ extension Reader {
             menu.addItem(.separator())
             let layouts = NSMenu()
             menu.addItem(withTitle: "页面布局", action: nil, keyEquivalent: "").submenu = layouts
-            for (mode, cmd) in zip(Self.modes, [Command.continuous, .single, .double, .spread]) {
+            for cmd in Command.allCases {
+                guard let mode = cmd.layout else { continue }
                 let item = layouts.command(cmd.label.0, #selector(run(_:)), self)
                 item.tag = cmd.rawValue
                 item.state = pdf.displayMode == mode ? .on : .off
@@ -64,11 +68,11 @@ extension Reader {
     @objc private func copyText() { pdf.copy(nil) }
 
     @objc private func findSelection(_ item: NSMenuItem) {
-        guard let text = item.representedObject as? String else { return }
+        guard pdf.document?.allowsCopying == true, let selection = item.representedObject as? PDFSelection,
+              let text = selection.string, !text.isEmpty else { return }
         search.field.stringValue = text
         search.show()
         search.changed()
-        resize()
     }
 
     @objc private func copyDocumentPath() {

@@ -5,10 +5,36 @@ enum Command: Int, CaseIterable {
     case printDoc, find, next, previous, sidebar, larger, smaller, actual, width, fit
     case continuous, single, double, spread, jump, back, forward, prevPage, nextPage
     var label: (String,String) {
-        [("打印…","p"),("查找","f"),("下一个结果","g"),("上一个结果","g"),
-         ("切换侧边栏","s"),("放大","="),("缩小","-"),("实际大小","0"),("适合宽度","2"),("适合页面","1"),
-         ("连续滚动",""),("单页",""),("双页",""),("双页连续",""),("跳转到页","l"),
-         ("后退","["),("前进","]"),("上一页",""),("下一页","")][rawValue]
+        switch self {
+        case .printDoc: return ("打印…","p")
+        case .find: return ("查找","f")
+        case .next: return ("下一个结果","g")
+        case .previous: return ("上一个结果","g")
+        case .sidebar: return ("切换侧边栏","s")
+        case .larger: return ("放大","=")
+        case .smaller: return ("缩小","-")
+        case .actual: return ("实际大小","0")
+        case .width: return ("适合宽度","2")
+        case .fit: return ("适合页面","1")
+        case .continuous: return ("连续滚动","")
+        case .single: return ("单页","")
+        case .double: return ("双页","")
+        case .spread: return ("双页连续","")
+        case .jump: return ("跳转到页","l")
+        case .back: return ("后退","[")
+        case .forward: return ("前进","]")
+        case .prevPage: return ("上一页","")
+        case .nextPage: return ("下一页","")
+        }
+    }
+    var layout: PDFDisplayMode? {
+        switch self {
+        case .continuous: return .singlePageContinuous
+        case .single: return .singlePage
+        case .double: return .twoUp
+        case .spread: return .twoUpContinuous
+        default: return nil
+        }
     }
 }
 
@@ -17,6 +43,12 @@ final class ReaderWindow: NSWindow {
     private var dragStart: (point: NSPoint, origin: NSPoint)?
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53, representedURL != nil,
+           let reader = windowController as? Reader, reader.search.isOpen,
+           (firstResponder as? NSTextView)?.hasMarkedText() != true {
+            reader.search.close()
+            return
+        }
         switch event.type {
         case .leftMouseDown, .rightMouseDown:
             dragStart = nil
@@ -65,7 +97,20 @@ final class ReaderWindow: NSWindow {
             let delta = event.scrollingDeltaY
             guard delta != 0 else { return }
             let step = event.hasPreciseScrollingDeltas ? max(-0.2, min(0.2, delta * 0.008)) : (delta > 0 ? 0.15 : -0.15)
-            pdf.scaleFactor = min(pdf.maxScaleFactor, max(pdf.minScaleFactor, pdf.scaleFactor * exp(step)))
+            let scale = min(pdf.maxScaleFactor, max(pdf.minScaleFactor, pdf.scaleFactor * exp(step)))
+            guard scale != pdf.scaleFactor else { return }
+            let cursor = pdf.convert(point, from:nil)
+            guard let page = pdf.page(for:cursor, nearest:true) else { return }
+            let anchor = pdf.convert(cursor, to:page)
+            pdf.scaleFactor = scale
+            pdf.layoutSubtreeIfNeeded()
+            let projected = clip.convert(pdf.convert(anchor, from:page), from:pdf)
+            let target = clip.convert(point, from:nil)
+            var bounds = clip.bounds
+            bounds.origin.x += projected.x - target.x
+            bounds.origin.y += projected.y - target.y
+            clip.scroll(to:clip.constrainBoundsRect(bounds).origin)
+            scroll.reflectScrolledClipView(clip)
             return
         }
         if event.type == .leftMouseDown, event.clickCount == 1,
@@ -151,9 +196,17 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     lazy var side = Sidebar()
     let page = NSTextField()
     let total = NSTextField(labelWithString:"")
-    let percent = NSTextField(labelWithString:"")
+    private let percent = NSButton(title:"100%",target:nil,action:nil)
     var zoom = 1
-    var saving: DispatchWorkItem?
+    private var saving: DispatchSourceTimer?
+    private var historyCleared = false
+    private var viewportPending = false
+    private var continuousSize = NSSize.zero
+    private var compactGroups = [NSView]()
+    private var groupWidths = [CGFloat]()
+    private var findGroup = NSView()
+    private var lastSaved: [String:Double]?
+    private var resizePending = false
     var restoring = false
     static let modes: [PDFDisplayMode] = [.singlePageContinuous,.singlePage,.twoUp,.twoUpContinuous]
 
@@ -173,8 +226,9 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     required init?(coder:NSCoder) { fatalError() }
 
     func mount(_ view:NSView, fill:Bool) {
-        let root = DropView(frame:window!.contentView!.bounds)
-        window!.contentView = root
+        guard let window, let content = window.contentView else { return }
+        let root = DropView(frame:content.bounds)
+        window.contentView = root
         root.addSubview(view)
         view.translatesAutoresizingMaskIntoConstraints = false
         if fill {
@@ -196,7 +250,7 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     @objc func reopen(_ b:NSButton) { if let path = b.toolTip { app.open(URL(fileURLWithPath:path)) } }
 
     func load(_ url:URL) -> Bool {
-        guard let doc = PDFDocument(url:url) else { return failure() }
+        guard let doc = PDFDocument(url:url) else { return failure(url) }
         while doc.isLocked {
             let alert = NSAlert()
             alert.messageText = "请输入密码以打开 " + url.lastPathComponent
@@ -208,31 +262,43 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
             guard alert.runModal() == .alertFirstButtonReturn else { return false }
             if !doc.unlock(withPassword:field.stringValue) { NSSound.beep() }
         }
-        guard doc.pageCount > 0 else { return failure() }
+        guard doc.pageCount > 0 else { return failure(url) }
+        guard let w = window else { return false }
         restoring = true
-        window!.titleVisibility = .visible
-        window!.titlebarAppearsTransparent = false
-        window!.representedURL = url
-        window!.title = url.lastPathComponent
-        window!.tab.toolTip = url.path
-        if doc.pageCount > 1 { window!.tab.accessoryView = tabProgress }
+        w.titleVisibility = .visible
+        w.titlebarAppearsTransparent = false
+        w.representedURL = url
+        w.title = url.lastPathComponent
+        w.tab.toolTip = url.path
+        if doc.pageCount > 1 { w.tab.accessoryView = tabProgress }
         updateTabStyle()
-        let state = (prefs.dictionary(forKey:"states")?[url.path] as? [String:Double]) ?? [:]
-        let layout = Int(state["layout"] ?? Double(prefs.integer(forKey:"layout")))
-        pdf.displayMode = Self.modes[layout]
+        let state = prefs.bool(forKey:"remember")
+            ? (prefs.dictionary(forKey:"states")?[url.path] as? [String:Double] ?? [:]) : [:]
+        func value(_ key: String, in range: ClosedRange<Double>) -> Double? {
+            guard let n = state[key], n.isFinite, range.contains(n) else { return nil }
+            return n
+        }
+        func mode(_ key: String, count: Int, fallback: Int) -> Int {
+            if let raw = state[key], let index = Int(exactly:raw), (0..<count).contains(index) { return index }
+            let index = prefs.integer(forKey:key)
+            return (0..<count).contains(index) ? index : fallback
+        }
+        pdf.displayMode = Self.modes[mode("layout",count:Self.modes.count,fallback:0)]
+        side.savedWidth = value("sideWidth",in:155...350) ?? 200
+        side.showsOutline = state["outline"] == 1
         pdf.delegate = self
         pdf.document = doc
         pdf.pageBreakMargins = NSEdgeInsets(top:6,left:6,bottom:6,right:6)
         pdf.minScaleFactor = 0.05
         pdf.maxScaleFactor = 10
-        doc.delegate = search
         total.stringValue = "/ \(doc.pageCount)"
         page.widthAnchor.constraint(equalToConstant:52).isActive = true
         page.target = self
         page.action = #selector(jump)
         func button(_ command:Command,_ symbol:String) -> NSButton {
-            let b = NSButton(image:NSImage(systemSymbolName:symbol,accessibilityDescription:command.label.0)!,
-                             target:self,action:#selector(run(_:)))
+            let b = NSButton(title:command.label.0,target:self,action:#selector(run(_:)))
+            b.image = NSImage(systemSymbolName:symbol,accessibilityDescription:command.label.0)
+                ?? NSImage(named:NSImage.actionTemplateName)
             b.tag = command.rawValue
             b.toolTip = command.label.0
             b.isBordered = false
@@ -255,57 +321,95 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         page.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         total.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         total.textColor = .secondaryLabelColor
+        percent.target = self
+        percent.action = #selector(run(_:))
+        percent.tag = Command.actual.rawValue
+        percent.isBordered = false
+        percent.toolTip = "恢复到 100%（⌘0）"
+        percent.heightAnchor.constraint(equalToConstant: 28).isActive = true
         percent.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         percent.alignment = .center
         percent.widthAnchor.constraint(equalToConstant: 52).isActive = true
-        navigation = row([
-            group(button(.sidebar,"sidebar.left")),
-            group(button(.back,"chevron.backward"),button(.forward,"chevron.forward")),
-            group(button(.prevPage,"chevron.up"),page,total,button(.nextPage,"chevron.down")),
-            group(button(.smaller,"minus"),percent,button(.larger,"plus")),
-            group(button(.width,"arrow.left.and.right"),button(.fit,"arrow.up.left.and.arrow.down.right"))
-        ])
-        controls = row([navigation,group(button(.find,"magnifyingglass")),search.bar])
+        let sidebar = group(button(.sidebar,"sidebar.left"))
+        let history = group(button(.back,"chevron.backward"),button(.forward,"chevron.forward"))
+        let pages = group(button(.prevPage,"chevron.up"),page,total,button(.nextPage,"chevron.down"))
+        let scaling = group(button(.smaller,"minus"),percent,button(.larger,"plus"))
+        let fitting = group(button(.width,"arrow.left.and.right"),button(.fit,"arrow.up.left.and.arrow.down.right"))
+        navigation = row([sidebar,history,pages,scaling,fitting])
+        compactGroups = [pages,sidebar,scaling,history,fitting]
+        groupWidths = compactGroups.map { $0.fittingSize.width }
+        findGroup = group(button(.find,"magnifyingglass"))
+        controls = row([navigation,findGroup])
         controls.edgeInsets = NSEdgeInsets(top:7,left:6,bottom:7,right:6)
-        sidebarRequested = (state["side"] ?? (prefs.bool(forKey:"side") ? 1 : 0)) != 0
+        switch state["side"] {
+        case 0: sidebarRequested = false
+        case 1: sidebarRequested = true
+        default: sidebarRequested = prefs.bool(forKey:"side")
+        }
         updateChrome()
         let body = row([side.view,pdf])
         body.spacing = 0
         let stack = row([controls,body],vertical:true)
         stack.spacing = 0
+        controls.centerXAnchor.constraint(equalTo:stack.centerXAnchor).isActive = true
         body.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive = true
         pdf.heightAnchor.constraint(equalTo:body.heightAnchor).isActive = true
         side.view.heightAnchor.constraint(equalTo:body.heightAnchor).isActive = true
         mount(stack,fill:true)
-        let index = min(Int(state["page"] ?? 0),doc.pageCount-1)
+        let index = min(max(0,state["page"].flatMap { Int(exactly:$0) } ?? 0),doc.pageCount-1)
         if let p = doc.page(at:index) {
             pdf.go(to:p)
-            zoom = Int(state["zoom"] ?? Double(prefs.integer(forKey:"zoom")))
-            if zoom == 3 { pdf.scaleFactor = state["scale"] ?? 1 } else { resize() }
-            if let x = state["x"], let y = state["y"] {
-                pdf.go(to:PDFDestination(page:p,at:NSPoint(x:x,y:y)))
+            zoom = mode("zoom",count:3,fallback:1)
+            if state["zoom"] == 3, let scale = value("scale",in:0.05...10) {
+                zoom = 3
+                pdf.scaleFactor = scale
+            } else { resize() }
+            let box = p.bounds(for:pdf.displayBox).standardized
+            if let x = state["x"], let y = state["y"], x.isFinite, y.isFinite,
+               !box.isEmpty, !box.isInfinite {
+                // PDFKit can report a viewport origin in the margin beside the page.
+                let point = NSPoint(x:min(box.maxX,max(box.minX,x)), y:min(box.maxY,max(box.minY,y)))
+                pdf.go(to:PDFDestination(page:p,at:point))
             }
         }
         restoring = false
         let center = NotificationCenter.default
-        center.addObserver(self,selector:#selector(update),name:.PDFViewPageChanged,object:pdf)
+        center.addObserver(self,selector:#selector(pageChanged),name:.PDFViewPageChanged,object:pdf)
         center.addObserver(self,selector:#selector(scaled),name:.PDFViewScaleChanged,object:pdf)
         if let clip = pdf.documentView?.enclosingScrollView?.contentView {
             clip.postsBoundsChangedNotifications = true
-            center.addObserver(self,selector:#selector(schedule),name:NSView.boundsDidChangeNotification,object:clip)
+            center.addObserver(self,selector:#selector(viewportChanged),name:NSView.boundsDidChangeNotification,object:clip)
         }
         update()
         window?.makeFirstResponder(pdf)
         return true
     }
-    func failure() -> Bool {
+    private func failure(_ url: URL) -> Bool {
         let a = NSAlert()
-        a.messageText = "无法读取 PDF，请检查文件内容和访问权限。"
+        let name = url.lastPathComponent
+        // PDFKit does not report why loading failed. Probe only on failure.
+        do {
+            let file = try FileHandle(forReadingFrom: url)
+            try? file.close()
+            a.messageText = "无法解析“\(name)”"
+            a.informativeText = "文件可能已损坏、没有可读页面或不是有效的 PDF。"
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            a.messageText = "文件不存在"
+            a.informativeText = "找不到“\(name)”，文件可能已被移动、重命名或删除。"
+        } catch CocoaError.fileReadNoPermission {
+            a.messageText = "没有权限读取“\(name)”"
+            a.informativeText = "请检查文件及所在文件夹的访问权限。"
+        } catch {
+            a.messageText = "无法读取“\(name)”"
+            a.informativeText = error.localizedDescription
+        }
+        a.informativeText += "\n\n" + url.path
+        a.addButton(withTitle: "确定")
         a.runModal()
         return false
     }
     override func cancelOperation(_ sender: Any?) {
-        if window?.representedURL != nil && !search.bar.isHidden { search.close() }
+        if window?.representedURL != nil && search.isOpen { search.close() }
         else { super.cancelOperation(sender) }
     }
     @objc func jump() {
@@ -315,18 +419,47 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         window?.makeFirstResponder(pdf)
         update()
     }
+    private var continuous: Bool {
+        pdf.displayMode == .singlePageContinuous || pdf.displayMode == .twoUpContinuous
+    }
+    private func spread(for index: Int, count: Int) -> Range<Int> {
+        guard pdf.displayMode == .twoUp || pdf.displayMode == .twoUpContinuous else {
+            return index..<(index+1)
+        }
+        let first = pdf.displaysAsBook ? 1 : 0
+        if index < first { return 0..<1 }
+        let start = index - (index-first) % 2
+        return start..<min(count,start+2)
+    }
     func resize() {
-        guard zoom != 3, let p = pdf.currentPage else { return }
-        let bounds = p.bounds(for:pdf.displayBox)
-        let rotated = p.rotation % 180 != 0
-        let width = rotated ? bounds.height : bounds.width
-        let height = rotated ? bounds.width : bounds.height
-        let two = pdf.displayMode == .twoUp || pdf.displayMode == .twoUpContinuous
-        let factor = (pdf.bounds.width - 28) / max(1,two ? width*2+12 : width)
-        let target = zoom == 0 ? 1 : zoom == 1 ? factor : min(factor,(pdf.bounds.height-16)/max(1,height))
+        guard zoom != 3, let doc = pdf.document, let p = pdf.currentPage,
+              pdf.bounds.width > 0, pdf.bounds.height > 0 else { return }
+        let current = doc.index(for:p)
+        guard current < doc.pageCount else { return }
+        let pages = spread(for:current,count:doc.pageCount)
+        var size = NSSize.zero
+        for i in pages {
+            guard let item = doc.page(at:i) else { continue }
+            let bounds = item.bounds(for:pdf.displayBox)
+            let rotated = item.rotation % 180 != 0
+            size.width += rotated ? bounds.height : bounds.width
+            size.height = max(size.height,rotated ? bounds.width : bounds.height)
+        }
+        if pages.count == 2 { size.width += 12 }
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return }
+        if continuous {
+            // Grow the reference only when encountering a larger spread. Avoid scanning the file.
+            continuousSize.width = max(continuousSize.width,size.width)
+            continuousSize.height = max(continuousSize.height,size.height)
+            size = continuousSize
+        }
+        let factor = (pdf.bounds.width - 28) / size.width
+        let target = zoom == 0 ? 1 : zoom == 1 ? factor : min(factor,(pdf.bounds.height-16)/size.height)
+        let scale = max(0.05,min(10,target))
+        guard target.isFinite, abs(pdf.scaleFactor - scale) > 0.00001 else { return }
         let old = restoring
         restoring = true
-        pdf.scaleFactor = max(0.05,min(10,target))
+        pdf.scaleFactor = scale
         restoring = old
     }
     @objc func toggleReaderToolbar() {
@@ -335,20 +468,45 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         prefs.set(toolbarHidden, forKey:"toolbarHidden")
         if toolbarHidden {
             window?.makeFirstResponder(pdf)
-            if !search.bar.isHidden { search.close() }
+            if search.isOpen { search.close() }
         }
         updateChrome()
         resize()
     }
 
     func updateChrome() {
-        let searching = !search.bar.isHidden
-        controls.isHidden = toolbarHidden && !searching
-        // Keep search on the button row even at the minimum window width.
-        navigation.isHidden = toolbarHidden || (searching && (window?.frame.width ?? 0) < 1200)
-        side.view.isHidden = toolbarHidden || !sidebarRequested
-        if !side.view.isHidden { side.attach(pdf) }
-        window?.contentView?.layoutSubtreeIfNeeded()
+        let searching = search.isOpen
+        let attached = controls.arrangedSubviews.contains(search.bar)
+        if searching && !attached { controls.addArrangedSubview(search.bar) }
+        if !searching && attached { controls.removeView(search.bar) }
+        let hideControls = toolbarHidden && !searching
+        let hideSide = toolbarHidden || !sidebarRequested
+        if !hideSide { side.attach(pdf) }
+        var remaining = (window?.contentView?.bounds.width ?? 0)
+            - controls.edgeInsets.left - controls.edgeInsets.right
+        if searching {
+            remaining -= search.bar.fittingSize.width + findGroup.fittingSize.width + controls.spacing * 2
+        }
+        var changed = searching != attached
+        func hide(_ view: NSView, _ hidden: Bool) {
+            guard view.isHidden != hidden else { return }
+            view.isHidden = hidden
+            changed = true
+        }
+        var visible = 0
+        for (group, width) in zip(compactGroups,groupWidths) {
+            let required = width + (visible == 0 ? 0 : navigation.spacing)
+            let show = !searching || remaining >= required
+            hide(group,!show)
+            if show {
+                remaining -= required
+                visible += 1
+            }
+        }
+        hide(controls,hideControls)
+        hide(navigation,toolbarHidden || visible == 0)
+        hide(side.view,hideSide)
+        if changed { window?.contentView?.layoutSubtreeIfNeeded() }
     }
 
     func windowDidBecomeMain(_ notification: Notification) { updateTabStyle() }
@@ -377,11 +535,22 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         tabProgress.active = active
     }
 
-    func windowDidResize(_ notification:Notification) {
-        if window?.representedURL != nil {
-            updateChrome()
-            resize()
+    func windowDidResize(_ notification:Notification) { requestResize() }
+    private func requestResize() {
+        guard window?.representedURL != nil, !resizePending else { return }
+        resizePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.resizePending else { return }
+            self.finishResize()
         }
+    }
+    func windowDidEndLiveResize(_ notification: Notification) {
+        if pdf.document != nil { finishResize() }
+    }
+    private func finishResize() {
+        resizePending = false
+        updateChrome()
+        resize()
     }
     @objc func scaled() {
         if !restoring { zoom = 3 }
@@ -390,30 +559,95 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     @objc func update() {
         if let p = pdf.currentPage, let d = pdf.document {
             page.integerValue = d.index(for:p)+1
-            tabProgress.progress = page.integerValue * 100 / d.pageCount
+            queueViewportUpdate()
         }
-        percent.stringValue = "\(Int(pdf.scaleFactor*100+0.5))%"
+        percent.title = "\(Int(pdf.scaleFactor*100+0.5))%"
         schedule()
     }
-    @objc func schedule() {
+    @objc private func pageChanged() {
+        update()
+        if !restoring, zoom == 1 || zoom == 2 { requestResize() }
+    }
+    @objc private func viewportChanged() {
+        queueViewportUpdate()
+        schedule()
+    }
+    private func queueViewportUpdate() {
+        guard !viewportPending else { return }
+        viewportPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.viewportPending = false
+            self.updateProgress()
+            self.search.updateHighlights()
+        }
+    }
+    private func updateProgress() {
+        guard let doc = pdf.document, doc.pageCount > 0, let current = pdf.currentPage,
+              let view = pdf.documentView, let clip = view.enclosingScrollView?.contentView else { return }
+        let index = doc.index(for:current)
+        guard index < doc.pageCount else { return }
+        let rect = clip.documentRect
+        let distance = rect.height - clip.bounds.height
+        if doc.pageCount == 1, let tab = window?.tab {
+            if distance > 1 {
+                if tab.accessoryView == nil { tab.accessoryView = tabProgress }
+            } else {
+                if tab.accessoryView === tabProgress { tab.accessoryView = nil }
+                return
+            }
+        }
+        let offset = clip.isFlipped ? clip.bounds.minY - rect.minY : rect.maxY - clip.bounds.maxY
+        let fraction = distance > 0 ? min(1,max(0,offset/distance)) : 1
+        let pages = spread(for:index,count:doc.pageCount)
+        let progress = continuous ? fraction :
+            (CGFloat(pages.lowerBound) + fraction * CGFloat(pages.count)) / CGFloat(doc.pageCount)
+        if progress.isFinite { tabProgress.progress = Int(progress * 100) }
+    }
+    func resetSavedState(forgetOpen: Bool) {
         saving?.cancel()
-        let task = DispatchWorkItem { [weak self] in self?.save() }
-        saving = task
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.7,execute:task)
+        saving = nil
+        lastSaved = nil
+        if forgetOpen, window?.representedURL != nil { historyCleared = true }
+    }
+    func schedule() {
+        guard !historyCleared, prefs.bool(forKey:"remember"), !restoring else { return }
+        if saving == nil {
+            let timer = DispatchSource.makeTimerSource(queue:.main)
+            timer.setEventHandler { [weak self] in self?.save() }
+            timer.activate()
+            saving = timer
+        }
+        saving?.schedule(deadline:.now()+0.7,leeway:.milliseconds(50))
     }
     func save() {
-        guard prefs.bool(forKey:"remember"),let path = window?.representedURL?.path,
+        guard !historyCleared, prefs.bool(forKey:"remember"),let path = window?.representedURL?.path,
               let doc = pdf.document,let p = pdf.currentPage else { return }
-        var states = prefs.dictionary(forKey:"states") as? [String:[String:Double]] ?? [:]
         let dest = pdf.currentDestination
         var data: [String:Double] = ["page":Double(doc.index(for:dest?.page ?? p)),
             "zoom":Double(zoom),"scale":pdf.scaleFactor,"side":sidebarRequested ? 1 : 0,
-            "layout":Double(Self.modes.firstIndex(of:pdf.displayMode) ?? 0),"time":Date().timeIntervalSince1970]
+            "sideWidth":side.savedWidth,"outline":side.showsOutline ? 1 : 0,
+            "layout":Double(Self.modes.firstIndex(of:pdf.displayMode) ?? 0)]
         data["x"] = dest.map { Double($0.point.x) }
         data["y"] = dest.map { Double($0.point.y) }
+        // Compare with tolerance, but keep the original precision for restoration.
+        if let lastSaved, lastSaved.count == data.count, data.allSatisfy({ key, value in
+            guard let old = lastSaved[key] else { return false }
+            let tolerance = key == "scale" ? 0.00001 : (key == "x" || key == "y" ? 0.1 : 0)
+            return abs(value-old) <= tolerance
+        }) { return }
+        lastSaved = data
+        var states = prefs.dictionary(forKey:"states") ?? [:]
+        data["time"] = Date().timeIntervalSince1970
         states[path] = data
-        if states.count > 100, let oldest = states.min(by:{ ($0.value["time"] ?? 0) < ($1.value["time"] ?? 0) }) {
-            states.removeValue(forKey:oldest.key)
+        if states.count > 100 {
+            func timestamp(_ key: String) -> Double {
+                guard let entry = states[key] as? [String:Double], let t = entry["time"],
+                      t.isFinite, t >= 0 else { return 0 }
+                return t
+            }
+            let older = states.keys.filter { $0 != path }.sorted { timestamp($0) < timestamp($1) }
+            for key in older.prefix(states.count - 100) { states.removeValue(forKey:key) }
         }
         prefs.set(states,forKey:"states")
     }
@@ -421,10 +655,9 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         saving?.cancel()
         NotificationCenter.default.removeObserver(self)
         if let url = window?.representedURL {
-            app.recordClosedTab(url)
+            if !historyCleared { app.recordClosedTab(url) }
             save()
-            pdf.document?.delegate = nil
-            pdf.document?.cancelFindString()
+            search.cancel()
             pdf.document = nil
         }
         app.readers.removeAll { $0 === self }
@@ -450,26 +683,38 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
                 alert.messageText = "此文档不允许打印。"
                 alert.runModal()
             }
-        case .find: search.show()
-        case .next,.previous: search.move(cmd == .next ? 1 : -1)
+            return
+        case .find:
+            search.show()
+            return
+        case .next,.previous:
+            search.move(cmd == .next ? 1 : -1)
+            return
         case .sidebar:
             sidebarRequested = toolbarHidden || !sidebarRequested
             if toolbarHidden { toggleReaderToolbar() } else { updateChrome() }
-        case .larger: pdf.zoomIn(nil)
-        case .smaller: pdf.zoomOut(nil)
-        case .actual,.width,.fit: zoom = cmd.rawValue - Command.actual.rawValue
+        case .larger:
+            pdf.zoomIn(nil)
+            return
+        case .smaller:
+            pdf.zoomOut(nil)
+            return
+        case .actual: zoom = 0
+        case .width: zoom = 1
+        case .fit: zoom = 2
         case .continuous,.single,.double,.spread:
-            pdf.displayMode = Self.modes[cmd.rawValue - Command.continuous.rawValue]
+            continuousSize = .zero
+            if let mode = cmd.layout { pdf.displayMode = mode }
         case .jump:
-            if !search.bar.isHidden { search.close() }
+            if search.isOpen { search.close() }
             if toolbarHidden { toggleReaderToolbar() }
             page.selectText(nil)
+            return
         case .back: pdf.goBack(nil)
         case .forward: pdf.goForward(nil)
         case .prevPage: pdf.goToPreviousPage(nil)
         case .nextPage: pdf.goToNextPage(nil)
         }
-        window?.contentView?.layoutSubtreeIfNeeded()
         resize()
         schedule()
     }

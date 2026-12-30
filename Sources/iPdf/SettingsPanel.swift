@@ -25,14 +25,16 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private func choice(_ title: String, _ key: String, _ values: [String]) -> NSView {
         let menu = NSPopUpButton()
         menu.addItems(withTitles: values)
-        menu.selectItem(at: prefs.integer(forKey: key))
+        let index = prefs.integer(forKey: key)
+        menu.selectItem(at: values.indices.contains(index) ? index : (key == "zoom" ? 1 : 0))
         menu.widthAnchor.constraint(equalToConstant: 148).isActive = true
         menus[key] = menu
         return setting(title, menu)
     }
 
     private func section(_ title: String, _ symbol: String, _ lines: [NSView]) -> NSView {
-        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!)
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         icon.contentTintColor = .controlAccentColor
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -105,13 +107,13 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     @objc private func clearHistory() {
         let alert = NSAlert()
         alert.messageText = "清空最近文件和阅读记录？"
-        alert.informativeText = "记录将立即删除，原始 PDF 文件会保留。已打开的文档可能再次记录阅读位置。"
+        alert.informativeText = "记录将立即删除，原始 PDF 文件会保留。已打开的文档在重新打开前不再记录阅读位置和关闭标签。"
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "清空").hasDestructiveAction = true
         if alert.runModal() == .alertSecondButtonReturn {
             app.clearClosedTabs()
             prefs.removeObject(forKey: "recent")
-            prefs.removeObject(forKey: "states")
+            app.clearReadingStates(forgetOpen:true)
             app.refreshHistory()
         }
     }
