@@ -97,9 +97,43 @@ final class Canvas: PDFView {
     }
 }
 
+private final class TabProgress: NSView {
+    var progress = 0 {
+        didSet { if progress != oldValue { needsDisplay = true } }
+    }
+    var active = false {
+        didSet { needsDisplay = true }
+    }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 48, height: 18) }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let tint = active ? NSColor.controlAccentColor : NSColor.secondaryLabelColor
+        let pill = NSRect(x: 0, y: 0, width: 44, height: 18)
+        tint.withAlphaComponent(active ? 0.15 : 0.08).setFill()
+        NSBezierPath(roundedRect: pill, xRadius: 9, yRadius: 9).fill()
+        let text = NSAttributedString(string: "\(progress)%", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: active ? NSColor.labelColor : NSColor.secondaryLabelColor
+        ])
+        let size = text.size()
+        text.draw(at: NSPoint(x: pill.midX - size.width / 2, y: pill.midY - size.height / 2))
+    }
+}
+
+private final class ToolGroup: NSStackView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+        super.draw(dirtyRect)
+    }
+}
+
 final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     lazy var pdf = Canvas()
     lazy var search = Search(reader:self)
+    private let tabProgress = TabProgress()
     private var controls = NSStackView()
     private var navigation = NSStackView()
     private(set) var toolbarHidden = prefs.bool(forKey:"toolbarHidden")
@@ -170,6 +204,9 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         window!.titlebarAppearsTransparent = false
         window!.representedURL = url
         window!.title = url.lastPathComponent
+        window!.tab.toolTip = url.path
+        if doc.pageCount > 1 { window!.tab.accessoryView = tabProgress }
+        updateTabStyle()
         let state = (prefs.dictionary(forKey:"states")?[url.path] as? [String:Double]) ?? [:]
         let layout = Int(state["layout"] ?? Double(prefs.integer(forKey:"layout")))
         pdf.displayMode = Self.modes[layout]
@@ -188,15 +225,38 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
                              target:self,action:#selector(run(_:)))
             b.tag = command.rawValue
             b.toolTip = command.label.0
-            b.bezelStyle = .texturedRounded
+            b.isBordered = false
+            b.imagePosition = .imageOnly
+            b.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+            b.widthAnchor.constraint(equalToConstant: 30).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 28).isActive = true
             return b
         }
-        navigation = row([button(.sidebar,"sidebar.left"),button(.back,"chevron.backward"),
-            button(.forward,"chevron.forward"),button(.prevPage,"chevron.up"),page,total,
-            button(.nextPage,"chevron.down"),button(.smaller,"minus"),percent,button(.larger,"plus"),
-            button(.width,"arrow.left.and.right"),button(.fit,"arrow.up.left.and.arrow.down.right")])
-        controls = row([navigation,button(.find,"magnifyingglass"),search.bar])
-        controls.edgeInsets = NSEdgeInsets(top:5,left:6,bottom:5,right:6)
+        func group(_ views: NSView...) -> NSStackView {
+            let stack = ToolGroup(views: views)
+            stack.alignment = .centerY
+            stack.spacing = 2
+            stack.edgeInsets = NSEdgeInsets(top: 2, left: 4, bottom: 2, right: 4)
+            return stack
+        }
+        page.isBordered = false
+        page.drawsBackground = false
+        page.alignment = .right
+        page.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        total.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        total.textColor = .secondaryLabelColor
+        percent.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        percent.alignment = .center
+        percent.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        navigation = row([
+            group(button(.sidebar,"sidebar.left")),
+            group(button(.back,"chevron.backward"),button(.forward,"chevron.forward")),
+            group(button(.prevPage,"chevron.up"),page,total,button(.nextPage,"chevron.down")),
+            group(button(.smaller,"minus"),percent,button(.larger,"plus")),
+            group(button(.width,"arrow.left.and.right"),button(.fit,"arrow.up.left.and.arrow.down.right"))
+        ])
+        controls = row([navigation,group(button(.find,"magnifyingglass")),search.bar])
+        controls.edgeInsets = NSEdgeInsets(top:7,left:6,bottom:7,right:6)
         sidebarRequested = (state["side"] ?? (prefs.bool(forKey:"side") ? 1 : 0)) != 0
         updateChrome()
         let body = row([side.view,pdf])
@@ -281,6 +341,32 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         window?.contentView?.layoutSubtreeIfNeeded()
     }
 
+    func windowDidBecomeMain(_ notification: Notification) { updateTabStyle() }
+    func windowDidResignMain(_ notification: Notification) { updateTabStyle() }
+
+    private func updateTabStyle() {
+        guard let window, let url = window.representedURL else { return }
+        let active = window.isMainWindow
+        let name = url.pathExtension.lowercased() == "pdf" ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent
+        let title = NSMutableAttributedString()
+        let symbol = active ? "doc.text.fill" : "doc.text"
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+            .applying(.init(paletteColors: [active ? .controlAccentColor : .secondaryLabelColor]))
+        if let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+            let attachment = NSTextAttachment()
+            attachment.image = icon
+            attachment.bounds = NSRect(x: 0, y: -3, width: 13, height: 15)
+            title.append(NSAttributedString(attachment: attachment))
+            title.append(NSAttributedString(string: "  "))
+        }
+        title.append(NSAttributedString(string: name, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: active ? .semibold : .regular),
+            .foregroundColor: active ? NSColor.labelColor : NSColor.secondaryLabelColor
+        ]))
+        window.tab.attributedTitle = title
+        tabProgress.active = active
+    }
+
     func windowDidResize(_ notification:Notification) {
         if window?.representedURL != nil {
             updateChrome()
@@ -292,7 +378,10 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         update()
     }
     @objc func update() {
-        if let p = pdf.currentPage, let d = pdf.document { page.integerValue = d.index(for:p)+1 }
+        if let p = pdf.currentPage, let d = pdf.document {
+            page.integerValue = d.index(for:p)+1
+            tabProgress.progress = page.integerValue * 100 / d.pageCount
+        }
         percent.stringValue = "\(Int(pdf.scaleFactor*100+0.5))%"
         schedule()
     }
@@ -321,7 +410,8 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     func windowWillClose(_ notification:Notification) {
         saving?.cancel()
         NotificationCenter.default.removeObserver(self)
-        if window?.representedURL != nil {
+        if let url = window?.representedURL {
+            app.recordClosedTab(url)
             save()
             pdf.document?.delegate = nil
             pdf.document?.cancelFindString()

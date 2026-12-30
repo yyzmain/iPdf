@@ -126,7 +126,8 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(file,"打开…","o",#selector(choose))
         recentMenu.delegate = self
         file.addItem(withTitle: recentMenu.title, action: nil, keyEquivalent: "").submenu = recentMenu
-        add(file,"关闭","w",#selector(NSWindow.performClose(_:)))
+        add(file,"关闭当前标签","w",#selector(closeCurrentTab))
+        add(file,"恢复上次关闭的标签","t",#selector(restoreTab),[.command,.shift])
         let edit = menu("编辑")
         for (name,key,action) in [("剪切","x","cut:"),("复制","c","copy:"),("粘贴","v","paste:"),("全选","a","selectAll:")] {
             add(edit,name,key,NSSelectorFromString(action))
@@ -175,6 +176,39 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         r.home()
         r.showWindow(nil)
     }
+    @objc private func closeCurrentTab() {
+        guard let window = NSApp.keyWindow else { return }
+        guard window.windowController is Reader else {
+            window.performClose(nil)
+            return
+        }
+        (window.tabGroup?.selectedWindow ?? window).close()
+    }
+
+    private var closedPaths = prefs.stringArray(forKey:"closedTabs") ?? [] {
+        didSet {
+            if prefs.bool(forKey:"history") {
+                prefs.set(closedPaths, forKey:"closedTabs")
+            } else {
+                prefs.removeObject(forKey:"closedTabs")
+            }
+        }
+    }
+
+    func recordClosedTab(_ url: URL) {
+        closedPaths = Array(([url.path] + closedPaths.filter { $0 != url.path }).prefix(10))
+    }
+
+    func clearClosedTabs() {
+        closedPaths = []
+    }
+
+    @objc private func restoreTab() {
+        guard let path = closedPaths.first else { return }
+        closedPaths.removeFirst()
+        open(URL(fileURLWithPath:path))
+    }
+
     @objc func choose() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.pdf]
@@ -200,6 +234,7 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 parent.addTabbedWindow(r.window!, ordered:.above)
             }
         }
+        closedPaths.removeAll { $0 == url.path }
         r.showWindow(nil)
         if prefs.bool(forKey:"history") {
             prefs.set(Array(([url.path] + recent.filter { $0 != url.path }).prefix(10)), forKey:"recent")
@@ -211,7 +246,10 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func refreshHistory() {
-        if !prefs.bool(forKey:"history") { prefs.removeObject(forKey:"recent") }
+        if !prefs.bool(forKey:"history") {
+            prefs.removeObject(forKey:"recent")
+            clearClosedTabs()
+        }
         if !prefs.bool(forKey:"remember") { prefs.removeObject(forKey:"states") }
         readers.filter { $0.window?.representedURL == nil }.forEach { $0.home() }
     }

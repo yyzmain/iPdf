@@ -109,6 +109,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "清空").hasDestructiveAction = true
         if alert.runModal() == .alertSecondButtonReturn {
+            app.clearClosedTabs()
             prefs.removeObject(forKey: "recent")
             prefs.removeObject(forKey: "states")
             app.refreshHistory()
