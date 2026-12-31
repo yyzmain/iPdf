@@ -177,6 +177,34 @@ private final class TabProgress: NSView {
     }
 }
 
+private final class ToolHover: NSView {
+    private var tint: NSColor = .systemGray
+
+    static func install(on view: NSView, color: NSColor) {
+        if let stack = view as? NSStackView {
+            stack.arrangedSubviews.forEach { install(on:$0,color:color) }
+            return
+        }
+        guard view is NSButton || (view as? NSTextField)?.isEditable == true else { return }
+        let overlay = ToolHover(frame:view.bounds)
+        overlay.tint = color
+        overlay.autoresizingMask = [.width,.height]
+        overlay.addTrackingArea(NSTrackingArea(rect:.zero,options:[.mouseEnteredAndExited,.activeInKeyWindow,.inVisibleRect],owner:overlay))
+        view.addSubview(overlay)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func mouseEntered(with event: NSEvent) { needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { needsDisplay = true }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let window, window.isKeyWindow, let control = superview as? NSControl,
+              control.isEnabled, control.currentEditor() == nil,
+              bounds.contains(convert(window.mouseLocationOutsideOfEventStream,from:nil)) else { return }
+        tint.withAlphaComponent(0.22).setFill()
+        NSBezierPath(roundedRect:bounds,xRadius:6,yRadius:6).fill()
+    }
+}
+
 private final class ToolGroup: NSStackView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.labelColor.withAlphaComponent(0.055).setFill()
@@ -191,6 +219,7 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
     private let tabProgress = TabProgress()
     private let controls = NSView()
     private lazy var toolbarHeight = controls.heightAnchor.constraint(equalToConstant:46)
+    private let hideToolbar = NSButton(title:"隐藏工具栏",target:nil,action:nil)
     private var toolbarGroups = [(view:NSView, center:NSLayoutConstraint)]()
     private(set) var toolbarHidden = prefs.bool(forKey:"toolbarHidden")
     private var sidebarRequested = false
@@ -338,8 +367,25 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         compactGroups = [pages,sidebar,scaling,history,fitting]
         findGroup = group(button(.find,"magnifyingglass"))
         toolbarHeight.isActive = true
+        hideToolbar.target = self
+        hideToolbar.action = #selector(toggleReaderToolbar)
+        hideToolbar.image = NSImage(systemSymbolName:"xmark",accessibilityDescription:"隐藏工具栏")
+        hideToolbar.imagePosition = .imageOnly
+        hideToolbar.isBordered = false
+        hideToolbar.symbolConfiguration = .init(pointSize:13,weight:.medium)
+        hideToolbar.toolTip = "隐藏工具栏和侧边栏（⌥⌘T）"
+        hideToolbar.translatesAutoresizingMaskIntoConstraints = false
+        controls.addSubview(hideToolbar)
+        ToolHover.install(on:hideToolbar,color:.systemRed)
+        NSLayoutConstraint.activate([
+            hideToolbar.trailingAnchor.constraint(equalTo:controls.trailingAnchor,constant:-8),
+            hideToolbar.centerYAnchor.constraint(equalTo:controls.centerYAnchor),
+            hideToolbar.widthAnchor.constraint(equalToConstant:30),
+            hideToolbar.heightAnchor.constraint(equalToConstant:28)
+        ])
         for view in [sidebar,history,pages,scaling,fitting,findGroup,search.bar] as [NSView] {
             controls.addSubview(view)
+            ToolHover.install(on:view,color:.systemGray)
             view.translatesAutoresizingMaskIntoConstraints = false
             let center = view.centerXAnchor.constraint(equalTo:controls.centerXAnchor)
             NSLayoutConstraint.activate([center,view.centerYAnchor.constraint(equalTo:controls.centerYAnchor)])
@@ -491,7 +537,9 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         let gap: CGFloat = 8
         var widths = [ObjectIdentifier: CGFloat]()
         var width: CGFloat = 0
-        let available = (window?.contentView?.bounds.width ?? 0) - 12
+        hideToolbar.isHidden = toolbarHidden
+        let margin: CGFloat = toolbarHidden ? 6 : 8 + 30 + gap
+        let available = (window?.contentView?.bounds.width ?? 0) - 2 * margin
         func include(_ view: NSView, required: Bool) {
             let measured = view.fittingSize.width
             let next = width + (widths.isEmpty ? 0 : gap) + measured
@@ -502,7 +550,7 @@ final class Reader: NSWindowController, NSWindowDelegate, PDFViewDelegate {
         if searching { include(search.bar,required:true) }
         if searching || !toolbarHidden { include(findGroup,required:true) }
         if !toolbarHidden {
-            for group in compactGroups { include(group,required:!searching) }
+            for group in compactGroups { include(group,required:false) }
         }
         let height: CGFloat = widths.isEmpty ? 0 : 46
         if toolbarHeight.constant != height {
