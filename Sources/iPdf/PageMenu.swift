@@ -34,9 +34,6 @@ extension Reader {
                 return
             }
         } else {
-            menu.command("复制文件路径", #selector(copyDocumentPath), self)
-            menu.command("在 Finder 中显示", #selector(revealDocument), self)
-            menu.addItem(.separator())
             for cmd in [Command.larger, .smaller, .actual, .fit, .width] {
                 menu.command(cmd.label.0, #selector(run(_:)), self, cmd.label.1).tag = cmd.rawValue
             }
@@ -57,6 +54,11 @@ extension Reader {
                 menu.command(title, #selector(NSWindow.toggleFullScreen(_:)), window, "f")
                     .keyEquivalentModifierMask = [.control, .command]
             }
+            menu.addItem(.separator())
+            menu.command("导出…", #selector(exportCurrentPage), self)
+            menu.addItem(.separator())
+            menu.command("复制文件路径", #selector(copyDocumentPath), self)
+            menu.command("在 Finder 中显示", #selector(revealDocument), self)
         }
         present(menu, event)
     }

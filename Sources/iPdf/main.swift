@@ -126,6 +126,7 @@ class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(file,"打开…","o",#selector(choose))
         recentMenu.delegate = self
         file.addItem(withTitle: recentMenu.title, action: nil, keyEquivalent: "").submenu = recentMenu
+        add(file,"导出…","e",#selector(Reader.exportDocument))
         add(file,"关闭当前标签","w",#selector(closeCurrentTab))
         add(file,"恢复上次关闭的标签","t",#selector(restoreTab),[.command,.shift])
         let edit = menu("编辑")
